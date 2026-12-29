@@ -27,4 +27,93 @@ const logHtml=[...r.log].reverse().map(x=>`<div>${esc(x)}</div>`).join('');show(
 function buy(item){socket.emit('buyItem',{item})}function readyShop(){socket.emit('shopReady')}function setSubTarget(){socket.emit('setSubmarineTarget',{targetId:document.getElementById('subTarget').value})}function setChallenge(){const question=document.getElementById('qText').value,answer=document.getElementById('qAnswer').value;if(!question.trim()||answer==='')return showNotice('Preencha a questão e a resposta numérica.');socket.emit('setChallenge',{question,answer:Number(answer)});showNotice('Questão enviada!')}
 function choose(type){const targetId=document.getElementById('target')?.value;if((type==='attack'||type==='bomb')&&!targetId)return showNotice('Escolha um adversário primeiro.');socket.emit('chooseAction',{type,targetId})}function renderMathQuestion(q){show(`<h2>🧠 Resolva a questão!</h2><p>O adversário preparou esta questão. Se acertar, seu ataque será realizado. Se errar, não haverá ataque.</p><div class="math-box"><strong>${esc(q.question)}</strong><input id="mathAnswer" type="number" placeholder="Sua resposta"></div><div class="actions"><button class="confirm" onclick="submitMath()">Enviar resposta</button></div>`)}function submitMath(){const v=document.getElementById('mathAnswer')?.value;if(v==='')return showNotice('Digite sua resposta.');mathQuestion=null;socket.emit('answerChallenge',{answer:Number(v)});close()}
 function showNotice(msg){let n=document.getElementById('notice');if(!n){modal.insertAdjacentHTML('beforeend','<div class="notice" id="notice"></div>');n=document.getElementById('notice')}n.textContent=msg;n.style.display='block'}function showMenuMessage(msg){show(`<h2>Ilhas em Guerra</h2><p>${esc(msg)}</p><div class="actions"><button class="confirm" onclick="close()">Continuar</button></div>`)}function openFriends(){show(`<h2>Amigos</h2><p>Convide seus amigos compartilhando o código da sala criada.</p><div class="notice" style="display:block">Lista de amigos e convites diretos poderão ser adicionados depois. O multiplayer por código já está disponível.</div><div class="actions"><button class="cancel" onclick="close()">Fechar</button></div>`)}function openSettings(){show(`<h2>Configurações</h2><p>Preferências desta versão.</p><label>Volume</label><select><option>Desligado</option><option selected>Normal</option><option>Alto</option></select><label>Efeitos visuais</label><select><option>Reduzidos</option><option selected>Normais</option><option>Altos</option></select><div class="actions"><button class="confirm" onclick="close()">Salvar</button></div>`)}document.addEventListener('keydown',e=>{if(e.key==='Escape')close()});
-</script></body></html>
+</script><style>
+button:focus-visible{outline:3px solid var(--cyan);outline-offset:2px}
+button:disabled{opacity:.45;cursor:not-allowed}
+input,select,button{min-height:44px}
+.game-modal #notice{position:sticky;bottom:0;border:1px solid var(--sand);z-index:3}
+.sair{background:#673c43;color:#fff;border-radius:20px;padding:8px 16px}
+.regras li{margin:8px 0;line-height:1.45}
+@media(max-width:760px){.shop-grid,.action-grid{grid-template-columns:1fr}input,select{font-size:16px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+<script>
+(()=>{
+const $=id=>document.getElementById(id);
+const voltarAoInicio=()=>{$('home').classList.remove('hidden');$('footer').classList.remove('hidden')};
+
+// Os botões "Voltar/Fechar" chamavam document.close() e não faziam nada
+window.fecharJanela=()=>window.close();
+const mostrar=show;
+show=html=>mostrar(html.replaceAll('onclick="close()"','onclick="fecharJanela()"'));
+
+// Clique fora ou Esc não fecham mais a sala nem a partida
+const fechar=close;
+window.close=()=>{if(!currentRoom)fechar()};
+
+const responder=submitMath;
+submitMath=()=>{responder();if(!mathQuestion&&latestRoom)renderGame(latestRoom)};
+
+// A tela não apaga mais o que você digitava quando outro jogador age
+const desenhar=renderGame;
+renderGame=r=>{
+  const ids=['qText','qAnswer','target','mathAnswer'];
+  const salvo={};
+  ids.forEach(id=>{const e=$(id);if(e&&e.value)salvo[id]=e.value});
+  const foco=document.activeElement?.id, rolagem=modal.scrollTop;
+  desenhar(r);
+  ids.forEach(id=>{const e=$(id);if(e&&salvo[id])e.value=salvo[id]});
+  if(foco)$(foco)?.focus({preventScroll:true});
+  modal.scrollTop=rolagem;
+  const topo=modal.querySelector('.game-head');
+  if(topo&&r.phase!=='finished'){
+    const b=document.createElement('button');
+    b.className='sair';b.textContent='Sair da partida';
+    b.onclick=()=>{
+      if(b.dataset.ok){leaveRoom();voltarAoInicio()}
+      else{b.dataset.ok=1;b.textContent='Toque de novo para sair'}
+    };
+    topo.appendChild(b);
+  }
+};
+
+const aviso=showMenuMessage;
+showMenuMessage=msg=>{voltarAoInicio();aviso(msg)};
+
+// Sala de espera: copiar código
+const sala=renderLobby;
+renderLobby=r=>{
+  sala(r);
+  const caixa=modal.querySelector('.room-code');
+  if(!caixa)return;
+  const b=document.createElement('button');
+  b.className='btn cancel wide';b.textContent='Copiar código';
+  b.onclick=()=>navigator.clipboard.writeText(r.code)
+    .then(()=>b.textContent='Código copiado')
+    .catch(()=>showNotice('Não deu para copiar. Anote o código acima.'));
+  caixa.after(b);
+};
+
+// Enter envia o formulário
+document.addEventListener('keydown',e=>{
+  if(e.key==='Enter'&&e.target.matches('#modal input')){
+    const id=e.target.id;
+    if(id==='mathAnswer')submitMath();
+    else if(id==='qText'||id==='qAnswer')setChallenge();
+    else modal.querySelector('.actions .confirm')?.click();
+  }
+});
+
+// "Como jogar" entra no lugar das configurações que não tinham efeito
+const botao=[...document.querySelectorAll('.menu-btn')].pop();
+botao.innerHTML='<span class="symbol">?</span>Como jogar';
+botao.onclick=()=>show(`<h2>Como jogar</h2><ul class="regras">
+<li>A partida alterna entre o turno da loja e o turno de ação.</li>
+<li>Na loja, compre melhorias e crie uma questão para quem atacar você.</li>
+<li>Na ação, escolha atacar, explorar recursos ou usar uma bomba.</li>
+<li>Cada soldado causa 2 de dano, e o Forte soma 4.</li>
+<li>Para atacar, é preciso acertar a questão do adversário.</li>
+</ul><div class="actions"><button class="confirm" onclick="close()">Entendi</button></div>`);
+})();
+</script>
+</body></html>
