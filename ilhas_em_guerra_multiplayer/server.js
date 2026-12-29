@@ -11,6 +11,7 @@ const rooms = new Map();
 app.use(express.static('public'));
 app.get('/health', (_req, res) => res.json({ ok: true, rooms: rooms.size }));
 
+const SIDES = ['esquerdo', 'central', 'direito'];
 const COLORS = ['#55c6e8', '#ef8b68', '#a78bfa'];
 const clamp = (n, min, max) => Math.max(min, Math.min(max, n));
 function makeCode() {
@@ -23,7 +24,7 @@ function makeCode() {
 function cleanName(value) { return String(value || '').trim().replace(/[<>]/g, '').slice(0, 16); }
 function newPlayer(id, name, index) {
   return { id, name, color: COLORS[index], hp: 100, maxHp: 100, soldiers: 6, dollars: 10, pink: 0,
-    orchards: 0, boughtOrchards: false, fort: false, bombs: 0, submarine: false, submarineLevel: 0, commander: false,
+    orchards: 0, boughtOrchards: false, fort: 0, bombs: 0, submarine: false, submarineLevel: 0, commander: false,
     damageDone: 0, damageByTarget: {}, defeatedSoldiers: 0, challenge: null, submarineTarget: null, ready: false, action: null, answer: null, eliminated: false };
 }
 function publicPlayer(p, viewerId) {
@@ -32,12 +33,18 @@ function publicPlayer(p, viewerId) {
     submarine: p.submarine, submarineLevel: p.submarineLevel, submarineTarget: p.submarineTarget, commander: p.commander, boughtOrchards: !!p.boughtOrchards,
     damageDone: p.damageDone, ready: p.ready, eliminated: p.eliminated,
     challenge: p.challenge ? { question: p.challenge.question } : null,
-    action: p.id === viewerId ? p.action : null };
+    action: p.id === viewerId && p.action ? { type: p.action.type } : null };
 }
 function publicRoom(room, viewerId) {
   return { code: room.code, status: room.status, phase: room.phase, round: room.round,
     hostId: room.hostId, maxPlayers: room.maxPlayers, players: room.players.map(p => publicPlayer(p, viewerId)),
-    log: room.log.slice(-8), winnerId: room.winnerId || null };
+    log: room.log.slice(-8), incoming: incomingFor(room, viewerId), winnerId: room.winnerId || null };
+}
+// Ataques que o jogador precisa defender (só depois que todos escolheram a ação)
+function incomingFor(room, id) {
+  const players = activePlayers(room);
+  if (room.phase !== 'action' || !players.every(p => p.action)) return [];
+  return players.filter(p => p.action.type === 'attack' && p.action.targetId === id && !p.action.defended).map(p => p.id);
 }
 function sendState(room) { room.players.forEach(p => io.to(p.id).emit('gameState', publicRoom(room, p.id))); }
 function log(room, message) { room.log.push(message); if (room.log.length > 30) room.log.shift(); }
@@ -55,17 +62,11 @@ function removePlayer(socket) {
   if (!room.players.length) { rooms.delete(code); return; }
   if (room.hostId === socket.id) room.hostId = room.players[0].id;
   if (room.status === 'playing' && activePlayers(room).length < 2) finishGame(room, activePlayers(room)[0]?.id || null);
-  sendState(room);
-}
-function randomChallenge() {
-  const kind = crypto.randomInt(3);
-  if (kind === 0) { const a = crypto.randomInt(3, 13), b = crypto.randomInt(2, 10), x = crypto.randomInt(2, 8); return { question: `Resolva: ${a}x + ${b} = ${a * x + b}`, answer: x }; }
-  if (kind === 1) { const a = crypto.randomInt(3, 13), b = crypto.randomInt(2, 9); return { question: `Regra de três: se ${a} unidades custam ${b * 5}, quanto custam ${a * 2}?`, answer: b * 10 }; }
-  const w = crypto.randomInt(3, 13), h = crypto.randomInt(3, 13); return { question: `Qual é a área de um retângulo de ${w} cm por ${h} cm?`, answer: w * h };
+  if (room.phase === 'action') maybeResolve(room); else sendState(room);
 }
 function startGame(room) {
   room.status = 'playing'; room.phase = 'shop'; room.round = 0;
-  room.players.forEach(p => { p.ready = false; p.hp = 100; p.maxHp = 100; p.soldiers = 6; p.dollars = 10; p.pink = 0; p.orchards = 0; p.boughtOrchards = false; p.fort = false; p.bombs = 0; p.submarine = false; p.submarineLevel = 0; p.commander = false; p.damageDone = 0; p.damageByTarget = {}; p.defeatedSoldiers = 0; p.eliminated = false; p.challenge = null; p.submarineTarget = null; p.action = null; });
+  room.players.forEach(p => { p.ready = false; p.hp = 100; p.maxHp = 100; p.soldiers = 6; p.dollars = 10; p.pink = 0; p.orchards = 0; p.boughtOrchards = false; p.fort = 0; p.bombs = 0; p.submarine = false; p.submarineLevel = 0; p.commander = false; p.damageDone = 0; p.damageByTarget = {}; p.defeatedSoldiers = 0; p.eliminated = false; p.challenge = null; p.submarineTarget = null; p.action = null; });
   log(room, 'A partida começou! Cada ilha inicia com 100 de vida, 6 soldados e $10.');
   sendState(room);
 }
@@ -93,7 +94,7 @@ function resolveRound(room) {
   for (const p of attacks) {
     const target = findPlayer(room, p.action.targetId);
     if (!target || target.eliminated) continue;
-    const base = preSoldiers.get(p.id) * 2 + (p.fort ? 4 : 0);
+    const base = preSoldiers.get(p.id) * 2 + p.fort * 4;
     const dealt = applyDamage(room, target, base, `${p.name} atacou`);
     p.damageDone += dealt;
     p.damageByTarget[target.id] = (p.damageByTarget[target.id] || 0) + dealt;
@@ -163,10 +164,12 @@ function resolveRound(room) {
 }
 function maybeResolve(room) {
   const players = activePlayers(room);
-  if (players.every(p => p.action && (p.action.type !== 'attack' || p.action.answered))) resolveRound(room);
+  if (players.every(p => p.action && (p.action.type !== 'attack' || p.action.defended || !players.some(t => t.id === p.action.targetId)))) resolveRound(room);
   else sendState(room);
 }
+const sendOnline = () => io.emit('online', io.engine.clientsCount);
 io.on('connection', socket => {
+  sendOnline();
   socket.on('createRoom', ({ name, maxPlayers } = {}) => {
     removePlayer(socket); const playerName = cleanName(name);
     if (!playerName) return socket.emit('roomError', 'Digite um nome válido.');
@@ -200,8 +203,8 @@ io.on('connection', socket => {
       const count = p.dollars >= 10 ? 2 : 1; p.dollars -= count === 2 ? p.dollars : 5; p.hp = Math.min(p.maxHp, p.hp + 10 * count);
       log(room, `${p.name} comprou ${count} Curandeiro(s) e recuperou ${10 * count} de vida.`);
     } else if (item === 'fort') {
-      if (p.fort) return fail('Você já possui um Forte.'); if (p.dollars < 6) return fail('Você precisa de $6 para comprar um Forte.');
-      p.dollars -= 6; p.fort = true; log(room, `${p.name} construiu um Forte (+4 de dano).`);
+      if (p.dollars < 6) return fail('Você precisa de $6 para comprar um Forte.');
+      p.dollars -= 6; p.fort++; log(room, `${p.name} construiu um Forte (agora +${p.fort * 4} de dano).`);
     } else if (item === 'orchards') {
       if (p.pink < 2) return fail('Você precisa de 2 Moedas Rosas.'); if (p.boughtOrchards) return fail('A compra de 3 Pomares é única por partida.');
       p.pink -= 2; p.orchards += 3; p.maxHp += 30; p.hp += 30; p.boughtOrchards = true; log(room, `${p.name} comprou 3 Pomares (+30 de vida).`);
@@ -217,13 +220,6 @@ io.on('connection', socket => {
     } else return fail('Compra desconhecida.');
     sendState(room);
   });
-  socket.on('setChallenge', ({ question, answer } = {}) => {
-    const room = roomFor(socket), p = room && findPlayer(room, socket.id);
-    if (!p || room.phase !== 'shop' || p.ready) return;
-    const q = String(question || '').trim().slice(0, 140), a = Number(answer);
-    if (!q || !Number.isFinite(a)) return socket.emit('roomError', 'Informe uma questão e uma resposta numérica.');
-    p.challenge = { question: q, answer: a }; log(room, `${p.name} preparou uma questão para seus atacantes.`); sendState(room);
-  });
   socket.on('setSubmarineTarget', ({ targetId } = {}) => {
     const room = roomFor(socket), p = room && findPlayer(room, socket.id), target = room && findPlayer(room, targetId);
     if (!p || room.phase !== 'shop' || p.ready || !p.submarine || !target || target.id === p.id || target.eliminated) return;
@@ -236,32 +232,31 @@ io.on('connection', socket => {
     if (activePlayers(room).every(x => x.ready)) { room.phase = 'action'; activePlayers(room).forEach(x => { x.ready = false; }); log(room, `Turno de ação ${room.round + 1}: escolham atacar ou explorar.`); }
     sendState(room);
   });
-  socket.on('chooseAction', ({ type, targetId } = {}) => {
+  socket.on('chooseAction', ({ type, targetId, side } = {}) => {
     const room = roomFor(socket), p = room && findPlayer(room, socket.id);
     if (!p || room.phase !== 'action' || p.action || p.eliminated) return;
     const target = room.players.find(x => x.id === targetId && !x.eliminated && x.id !== p.id);
     if (type === 'attack') {
       if (!target) return socket.emit('roomError', 'Escolha um adversário válido.');
-      const challenge = target.challenge || randomChallenge();
-      p.action = { type: 'attack', targetId: target.id, success: false, answered: false, question: challenge.question, expected: challenge.answer };
-      } else if (type === 'explore') p.action = { type: 'explore' };
+      if (!SIDES.includes(side)) return socket.emit('roomError', 'Escolha o lado do ataque.');
+      p.action = { type: 'attack', targetId: target.id, side, success: false, defended: false };
+    } else if (type === 'explore') p.action = { type: 'explore' };
     else if (type === 'bomb') {
       if (p.bombs < 1) return socket.emit('roomError', 'Você não tem bombas.');
       if (!target) return socket.emit('roomError', 'Escolha um adversário válido.');
       p.action = { type: 'bomb', targetId: target.id };
     } else return;
     maybeResolve(room);
-    if (type === 'attack') socket.emit('mathChallenge', { question: p.action.question });
   });
-  socket.on('answerChallenge', ({ answer } = {}) => {
-    const room = roomFor(socket), p = room && findPlayer(room, socket.id), action = p?.action;
-    if (!p || room.phase !== 'action' || !action || action.type !== 'attack' || action.answered) return;
-    const value = Number(answer); const expected = action.expected;
-    action.success = Number.isFinite(value) && value === expected; action.answered = true;
-    log(room, action.success ? `${p.name} resolveu a questão e confirmou o ataque!` : `${p.name} errou a questão: o ataque falhou.`);
+  socket.on('defend', ({ attackerId, side } = {}) => {
+    const room = roomFor(socket), p = room && findPlayer(room, socket.id);
+    if (!p || p.eliminated || !SIDES.includes(side) || !incomingFor(room, p.id).includes(attackerId)) return;
+    const attacker = findPlayer(room, attackerId), action = attacker.action;
+    action.defended = true; action.success = action.side !== side;
+    log(room, action.success ? `⚔️ ${attacker.name} atacou pelo lado ${action.side} e ${p.name} protegeu o lado ${side}: o ataque passou!` : `🛡️ ${p.name} adivinhou o lado ${side} e bloqueou o ataque de ${attacker.name}!`);
     maybeResolve(room);
   });
   socket.on('leaveRoom', () => removePlayer(socket));
-  socket.on('disconnect', () => removePlayer(socket));
+  socket.on('disconnect', () => { removePlayer(socket); sendOnline(); });
 });
 server.listen(PORT, () => console.log(`Ilhas em Guerra rodando na porta ${PORT}`));
